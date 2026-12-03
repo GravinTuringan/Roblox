@@ -1,0 +1,472 @@
+--[[
+  PS99 - Pet Targeting OPTIMIZED + CHARACTER BASED (standalone)
+  Mode "One" = pets spread EVENLY over every breakable inside Radius of YOUR character
+  Priority (Diamond, Lucky Block, Pinata, Comet) = ALL pets -> that 1 breakable
+
+  Stop:        getgenv().PetTargetStop()
+  Mode:        getgenv().PetTargetSetMode("One") / ("All")
+  Priority:    getgenv().PetTargetPriority(true/false)
+  Radius:      getgenv().PetTargetRadius(100)
+  Show pets:   getgenv().PetTargetShowPets()
+]]
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local player            = Players.LocalPlayer
+
+-- ================= CONFIG =================
+local CFG = {
+    Enabled    = true,
+    Mode       = "One",   -- "One" (even spread) or "All"
+    Priority   = true,    -- priority breakables force ALL pets onto them
+    Radius     = 100,     -- distance from YOUR character
+    Refresh    = 1.5,     -- re-send join table + verify targets (s)
+    Recheck    = 1,       -- safety full re-assign (s)
+    MoveDirty  = 15,      -- studs you must move before re-evaluating the radius
+    MovePets   = true,    -- set pet targets
+    FastTarget = true,    -- skip PlayerPet:SetTarget (no SW_Steer). Set false if pets don't work
+    SendJoin   = true,    -- fire Breakables_JoinPetBulk
+    HidePets   = false,   -- true = hide pets locally to save FPS
+    HideMode   = "Sim",   -- "Sim" = SIM_OFF (max FPS), "Render" = visuals only
+    Snap       = false,   -- teleport pets next to the breakable
+    SnapSpread = 3,
+    FakeArrive = false,   -- only if joins never happen
+    Speed      = nil,     -- finite number like 3, or nil = off (never math.huge)
+}
+
+-- matched with :find() against BreakableID / model name (case-insensitive)
+local PRIORITY = { "diamond", "lucky block", "pinata", "comet" }
+
+if getgenv().PetTargetStop then pcall(getgenv().PetTargetStop) end
+
+-- ================= REFS =================
+local joinRemote = ReplicatedStorage:WaitForChild("Network"):WaitForChild("Breakables_JoinPetBulk")
+local PlayerPet  = require(ReplicatedStorage.Library.Client.PlayerPet)
+local CustomPet  = require(ReplicatedStorage.Library.Client.CustomPet)
+local folder     = workspace:WaitForChild("__THINGS"):WaitForChild("Breakables")
+
+-- ================= STATE =================
+local list     = {}   -- live breakables (array, swap-remove)
+local idx      = {}   -- model -> index in list
+local cache    = {}   -- model -> Vector3
+local cfCache  = {}   -- model -> CFrame
+local uidCache = {}   -- model -> string uid
+local rawUid   = {}   -- model -> raw attribute
+local isPrio   = {}   -- model -> bool
+local assign   = {}   -- pet key -> model
+local sent     = {}   -- pet key -> uid last joined
+local keyOf    = setmetatable({}, { __mode = "k" })
+local speedSet = setmetatable({}, { __mode = "k" })
+local quieted  = setmetatable({}, { __mode = "k" })
+local current, focus = nil, nil
+local conns    = {}
+local petList, petDirty = {}, true
+local dirty, idle = true, false
+local refPos   = nil  -- where the last breakable broke (chain targeting)
+local lastPos  = nil  -- your position at the last step
+local scheduled = false
+local payload  = {}
+
+-- ================= HELPERS =================
+local function key(pet)
+    local k = keyOf[pet]
+    if not k then k = tostring(pet.euid); keyOf[pet] = k end
+    return k
+end
+
+local function myPos()
+    local c = player.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    return r and r.Position
+end
+
+local function checkPriority(m)
+    local id = m:GetAttribute("BreakableID")
+    local nm = (type(id) == "string" and id or m.Name):lower()
+    for _, t in ipairs(PRIORITY) do
+        if nm:find(t, 1, true) then return true end
+    end
+    return false
+end
+
+local function addToList(m)
+    if idx[m] then return end
+    list[#list + 1] = m
+    idx[m] = #list
+end
+
+local function removeFromList(m)
+    local i = idx[m]
+    if not i then return end
+    local last = list[#list]
+    list[i] = last
+    idx[last] = i
+    list[#list] = nil
+    idx[m] = nil
+end
+
+local function cacheModel(m)
+    if not m:IsA("Model") then return end
+    local ok, cf = pcall(function() return m:GetPivot() end)
+    if not ok or not cf then return end
+    cache[m], cfCache[m] = cf.Position, cf
+    local raw = m:GetAttribute("BreakableUID")
+    rawUid[m] = raw
+    uidCache[m] = tostring(raw or m.Name)
+    isPrio[m] = checkPriority(m)
+    addToList(m)
+end
+
+local function forget(m)
+    removeFromList(m)
+    cache[m], cfCache[m], uidCache[m], rawUid[m], isPrio[m] = nil, nil, nil, nil, nil
+end
+
+local function myPets()
+    if not petDirty then return petList end
+    petDirty = false
+    local l = {}
+    local ok, all = pcall(PlayerPet.GetByPlayer, player)
+    if ok and type(all) == "table" then
+        for _, pet in pairs(all) do
+            if not pet.destroyed then l[#l + 1] = pet end
+        end
+    end
+    petList = l
+    return l
+end
+
+-- breakables inside the radius of your character
+local function candidates(me)
+    local cands, set, r = {}, {}, CFG.Radius
+    for i = 1, #list do
+        local m = list[i]
+        if (cache[m] - me).Magnitude <= r then
+            cands[#cands + 1] = m
+            set[m] = true
+        end
+    end
+    return cands, set
+end
+
+local function nearestTo(arr, from)
+    local best, bestD = nil, math.huge
+    for i = 1, #arr do
+        local m = arr[i]
+        local d = (cache[m] - from).Magnitude
+        if d < bestD then best, bestD = m, d end
+    end
+    return best
+end
+
+local function quiet(pet)
+    local cp = pet.cpet
+    if not cp then return end
+    if CFG.HideMode == "Sim" then
+        pcall(cp.SetInstanceVisible, cp, false)
+    else
+        pcall(cp.SetVisible, cp, false)
+    end
+end
+
+local function snapPet(pet, model, index)
+    local cp = pet.cpet
+    if not cp then return end
+    local base = cfCache[model]
+    if not base then return end
+    local a = index * 2.399963
+    local r = CFG.SnapSpread * math.sqrt((index % 12) + 1) / 3.5
+    local cf = base * CFrame.new(math.cos(a) * r, 0, math.sin(a) * r)
+    pcall(function()
+        cp.physical:PivotTo(cf)
+        if cp.actor then cp.actor:SendMessage("Reposition", cp.uid, cp.bucketId) end
+    end)
+    if CFG.FakeArrive then
+        task.defer(function() pcall(function() cp.Arrived:FireAsync() end) end)
+    end
+end
+
+-- ================= ASSIGN =================
+-- keeps valid assignments, sends orphans to the least-loaded breakable,
+-- then rebalances until counts differ by at most 1
+local function spreadEvenly(pets, cands, ref)
+    local lists, counts = {}, {}
+    for i = 1, #cands do lists[cands[i]] = {}; counts[cands[i]] = 0 end
+
+    local orphans = {}
+    for i = 1, #pets do
+        local pet = pets[i]
+        local a = assign[key(pet)]
+        local l = a and lists[a]
+        if l then
+            l[#l + 1] = pet
+            counts[a] += 1
+        else
+            orphans[#orphans + 1] = pet
+        end
+    end
+
+    for i = 1, #orphans do
+        local pick, low, lowD = nil, math.huge, math.huge
+        for j = 1, #cands do
+            local m = cands[j]
+            local c = counts[m]
+            if c < low then
+                pick, low, lowD = m, c, (cache[m] - ref).Magnitude
+            elseif c == low then
+                local d = (cache[m] - ref).Magnitude
+                if d < lowD then pick, lowD = m, d end
+            end
+        end
+        if pick then
+            local l = lists[pick]
+            l[#l + 1] = orphans[i]
+            counts[pick] += 1
+            assign[key(orphans[i])] = pick
+        end
+    end
+
+    for _ = 1, #pets do
+        local maxM, minM, maxC, minC = nil, nil, -1, math.huge
+        for j = 1, #cands do
+            local m = cands[j]
+            local c = counts[m]
+            if c > maxC then maxM, maxC = m, c end
+            if c < minC then minM, minC = m, c end
+        end
+        if not maxM or maxC - minC <= 1 then break end
+        local from, to = lists[maxM], lists[minM]
+        local pet = from[#from]
+        from[#from] = nil
+        to[#to + 1] = pet
+        counts[maxM] -= 1
+        counts[minM] += 1
+        assign[key(pet)] = minM
+    end
+end
+
+local function assignPets(pets, cands, set, me)
+    local ref = refPos or me
+
+    -- 1. priority override: ALL pets -> nearest priority breakable
+    if CFG.Priority then
+        local prio
+        for i = 1, #cands do
+            if isPrio[cands[i]] then
+                prio = prio or {}
+                prio[#prio + 1] = cands[i]
+            end
+        end
+        if prio then
+            if not (focus and set[focus] and isPrio[focus]) then
+                focus = nearestTo(prio, ref)
+            end
+            for i = 1, #pets do assign[key(pets[i])] = focus end
+            return
+        end
+    end
+    focus = nil
+
+    -- 2. "All"
+    if CFG.Mode == "All" then
+        if not (current and set[current]) then
+            current = nearestTo(cands, ref)
+        end
+        for i = 1, #pets do assign[key(pets[i])] = current end
+        return
+    end
+
+    -- 3. "One": even spread
+    spreadEvenly(pets, cands, ref)
+end
+
+-- ================= DISPATCH =================
+local function dispatch(pets, resend)
+    table.clear(payload)
+    local n, touched = 0, nil
+
+    for i = 1, #pets do
+        local pet = pets[i]
+        local k = key(pet)
+        local model = assign[k]
+        if model and idx[model] then
+            local uid = uidCache[model]
+
+            if CFG.HidePets and (resend or not quieted[pet]) then
+                quieted[pet] = true
+                quiet(pet)
+            end
+
+            if CFG.Speed and not speedSet[pet] then
+                speedSet[pet] = true
+                pcall(function() pet.cpet:SetSpeed(CFG.Speed) end)
+            end
+
+            local tt, tv = pet:GetTargetType(), pet:GetTargetValue()
+            if not (tt == "Breakable" and tostring(tv) == uid) then
+                if CFG.MovePets then
+                    if CFG.FastTarget then
+                        pet.target = model
+                        pcall(pet.cpet.SetTarget, pet.cpet, model)
+                        touched = touched or {}
+                        touched[model] = true
+                    else
+                        pcall(pet.SetTarget, pet, model)
+                    end
+                end
+                if CFG.Snap then snapPet(pet, model, i) end
+                sent[k] = nil
+            end
+
+            if resend or sent[k] ~= uid then
+                payload[k] = uid
+                sent[k] = uid
+                n += 1
+            end
+        end
+    end
+
+    if touched then
+        for m in pairs(touched) do
+            pcall(CustomPet.UpdateBreakablePlacements, rawUid[m])
+        end
+    end
+    if CFG.SendJoin and n > 0 then
+        pcall(joinRemote.FireServer, joinRemote, payload)
+    end
+end
+
+local function release(pets)
+    for i = 1, #pets do
+        local pet = pets[i]
+        local k = key(pet)
+        assign[k], sent[k] = nil, nil
+        if pet:GetTargetType() == "Breakable" then pcall(pet.ClearTarget, pet) end
+    end
+    current, focus = nil, nil
+end
+
+local function step()
+    dirty = false
+    local me = myPos()
+    if not me then return end
+    lastPos = me
+    local pets = myPets()
+    local cands, set = candidates(me)
+    if #cands == 0 then
+        if not idle then idle = true; release(pets) end
+        return
+    end
+    idle = false
+    assignPets(pets, cands, set, me)
+    dispatch(pets, false)
+end
+
+-- coalesce several events in one frame into a single step
+local function schedule()
+    dirty = true
+    if scheduled then return end
+    scheduled = true
+    task.defer(function()
+        scheduled = false
+        if CFG.Enabled and dirty then pcall(step) end
+    end)
+end
+
+-- ================= EVENTS =================
+for _, m in ipairs(folder:GetChildren()) do cacheModel(m) end
+
+conns[#conns + 1] = folder.ChildAdded:Connect(function(m)
+    cacheModel(m)
+    schedule()
+    -- attributes can replicate late, so re-read once
+    task.defer(function()
+        if m.Parent then cacheModel(m); schedule() end
+    end)
+end)
+
+conns[#conns + 1] = folder.ChildRemoved:Connect(function(m)
+    refPos = cache[m] or refPos
+    forget(m)
+    if m == current then current = nil end
+    if m == focus then focus = nil end
+    schedule()
+end)
+
+for _, ev in ipairs({ PlayerPet.Created, PlayerPet.Destroyed }) do
+    pcall(function()
+        local c = ev:Connect(function() petDirty = true; schedule() end)
+        if c and c.Disconnect then conns[#conns + 1] = c end
+    end)
+end
+
+-- ================= MAIN LOOP =================
+-- idle frames: timers plus one distance check against your last position
+local lastRefresh, lastRecheck = 0, 0
+conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+    if not CFG.Enabled then return end
+    local now = os.clock()
+
+    if (now - lastRecheck) >= CFG.Recheck then
+        lastRecheck = now
+        petDirty = true
+        dirty = true
+    end
+
+    if not dirty then
+        local me = myPos()
+        if me and lastPos and (me - lastPos).Magnitude > CFG.MoveDirty then dirty = true end
+    end
+
+    if dirty then pcall(step) end
+
+    if (now - lastRefresh) >= CFG.Refresh then
+        lastRefresh = now
+        if not idle then pcall(dispatch, myPets(), true) end
+    end
+end)
+
+-- ================= CONTROLS =================
+getgenv().PetTargetStop = function()
+    CFG.Enabled = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    warn("[PetTarget] stopped")
+end
+
+getgenv().PetTargetSetMode = function(mode)
+    mode = tostring(mode):lower()
+    if mode == "one" then CFG.Mode = "One"
+    elseif mode == "all" then CFG.Mode = "All"
+    else warn("[PetTarget] mode must be 'One' or 'All'") return end
+    table.clear(assign); table.clear(sent); current, focus = nil, nil
+    schedule()
+    warn("[PetTarget] mode = " .. CFG.Mode)
+end
+
+getgenv().PetTargetPriority = function(on)
+    CFG.Priority = on and true or false
+    table.clear(assign); table.clear(sent); current, focus = nil, nil
+    schedule()
+    warn("[PetTarget] priority = " .. tostring(CFG.Priority))
+end
+
+getgenv().PetTargetRadius = function(r)
+    r = tonumber(r)
+    if not r or r <= 0 then warn("[PetTarget] radius must be a positive number") return end
+    CFG.Radius = r
+    schedule()
+    warn("[PetTarget] radius = " .. r)
+end
+
+getgenv().PetTargetShowPets = function()
+    CFG.HidePets = false
+    for _, pet in ipairs(myPets()) do
+        pcall(function() pet.cpet:SetInstanceVisible(true) end)
+        pcall(function() pet.cpet:SetVisible(true) end)
+    end
+    table.clear(quieted)
+    warn("[PetTarget] pets shown")
+end
+
+warn("[PetTarget] CHAR-BASED running, mode = " .. CFG.Mode .. ", radius = " .. CFG.Radius)
